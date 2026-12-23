@@ -4,14 +4,15 @@ import {
   X, Plus, ChevronDown, Image as ImageIcon, 
   Send, Calendar, Clock, CheckCircle2, FileText, Loader2, AlertTriangle, HelpCircle,
   Edit3, Trash2, Paperclip, User, Users, Folder, Star, Zap, CheckSquare,
-  ArrowLeft, MoveRight, Briefcase, FolderTree, Settings, Download, Upload, Copy, PhoneCall, Printer, LogOut
+  ArrowLeft, MoveRight, Briefcase, FolderTree, Settings, Download, Upload, Copy, PhoneCall, Printer, LogOut,
+  Archive, Sparkles, ChevronRight
 } from 'lucide-react';
 import html2pdf from 'html2pdf.js';
 
 // --- FIREBASE IMPORTS ---
 import { initializeApp } from "firebase/app";
 import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "firebase/auth";
-import { getFirestore, collection, doc, setDoc, onSnapshot, updateDoc, deleteDoc, getDocs } from "firebase/firestore";
+import { getFirestore, collection, doc, setDoc, onSnapshot, updateDoc, deleteDoc, getDocs, getDoc, writeBatch } from "firebase/firestore";
 
 const firebaseConfig = {
   apiKey: "AIzaSyAxL8ejtFBr7m7OJ8gYgd1NpyluwGpiZgA",
@@ -32,6 +33,48 @@ try {
 }
 
 const CANVAS_APP_ID = typeof __app_id !== 'undefined' ? __app_id : 'tanur-tracker-default';
+
+// --- OLD / NEW SECTIONS ---
+// "old" uses the original collections exactly as before, so existing data is never moved or rewritten.
+// "new" keeps its own copies in collections ending in "_new". Staff logins are shared by both.
+const SECTIONED_COLLECTIONS = ['main_folders', 'categories', 'projects', 'project_updates'];
+const sectionColl = (section, name) => {
+  if (section !== 'old' && section !== 'new') throw new Error(`Unknown section: ${section}`);
+  if (!SECTIONED_COLLECTIONS.includes(name)) return name;
+  return section === 'new' ? `${name}_new` : name;
+};
+
+// The New section starts with the same folders as Old (no projects). This copies the folder
+// definitions once, in one atomic batch, and never touches the Old collections.
+const ensureNewSectionFolders = async (db) => {
+  const base = ['artifacts', CANVAS_APP_ID, 'public', 'data'];
+  const metaRef = doc(db, ...base, 'section_meta', 'new_section');
+  const meta = await getDoc(metaRef);
+  if (meta.exists() && meta.data().foldersCopied) return;
+
+  const [oldMain, oldCats, newMain, newCats] = await Promise.all([
+    getDocs(collection(db, ...base, 'main_folders')),
+    getDocs(collection(db, ...base, 'categories')),
+    getDocs(collection(db, ...base, 'main_folders_new')),
+    getDocs(collection(db, ...base, 'categories_new')),
+  ]);
+  const haveMain = new Set(newMain.docs.map(d => d.id));
+  const haveCats = new Set(newCats.docs.map(d => d.id));
+  const writes = [];
+  oldMain.docs.forEach(d => { if (!haveMain.has(d.id)) writes.push([doc(db, ...base, 'main_folders_new', d.id), d.data()]); });
+  oldCats.docs.forEach(d => { if (!haveCats.has(d.id)) writes.push([doc(db, ...base, 'categories_new', d.id), d.data()]); });
+
+  // Firestore batches hold up to 500 writes; keep the marker in the last batch.
+  const CHUNK = 400;
+  for (let i = 0; i < Math.max(writes.length, 1); i += CHUNK) {
+    const batch = writeBatch(db);
+    writes.slice(i, i + CHUNK).forEach(([ref, data]) => batch.set(ref, data));
+    if (i + CHUNK >= writes.length) {
+      batch.set(metaRef, { foldersCopied: true, copiedAt: new Date().toISOString(), mainFolders: oldMain.size, categories: oldCats.size });
+    }
+    await batch.commit();
+  }
+};
 
 // --- CLOUDINARY UPLOAD FUNCTION ---
 const uploadToCloudinary = async (fileData, resourceType = 'auto') => {
@@ -547,6 +590,49 @@ function LoginScreen({ onLogin, staffUsers, authError, allUpdates }) {
   );
 }
 
+function SectionChooser({ onChoose, onLogOut, userName }) {
+  const options = [
+    { id: 'old', label: 'Old', Icon: Archive, color: 'from-slate-500 to-slate-700' },
+    { id: 'new', label: 'New', Icon: Sparkles, color: 'from-indigo-500 to-violet-600' },
+  ];
+  return (
+    <div className="min-h-screen bg-slate-100 flex flex-col font-sans" style={{ fontFamily: "'Sora', 'Noto Serif Malayalam', sans-serif" }}>
+      <header className="bg-white shadow-sm">
+        <div className="max-w-3xl mx-auto px-5 sm:px-8 py-3 flex justify-between items-center">
+          <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
+            <MapIcon className="w-5 h-5 sm:w-6 sm:h-6 text-indigo-600" />
+            Tanur Projects Tracker
+          </h1>
+          <button onClick={onLogOut} className="p-2 bg-slate-100 hover:bg-red-100 text-slate-700 hover:text-red-600 rounded-full transition-colors" title="Log Out">
+            <LogOut className="w-5 h-5" />
+          </button>
+        </div>
+      </header>
+      <main className="flex-1 flex items-center justify-center px-6 sm:px-8 py-10">
+        <div className="w-full max-w-md">
+          <p className="text-center text-sm font-semibold text-slate-500 mb-6">{userName}</p>
+          <div className="flex flex-col gap-5">
+            {options.map(({ id, label, Icon, color }) => (
+              <button
+                key={id}
+                onClick={() => onChoose(id)}
+                className={`relative overflow-hidden w-full rounded-2xl bg-gradient-to-br ${color} text-white px-6 py-7 shadow-md hover:shadow-xl active:scale-[0.98] transition-all duration-200 flex items-center gap-5 text-left group`}
+              >
+                <div className="absolute top-0 right-0 -mt-6 -mr-6 w-32 h-32 bg-white opacity-10 rounded-full blur-2xl"></div>
+                <div className="relative p-3.5 bg-white/20 rounded-xl backdrop-blur-sm">
+                  <Icon className="w-7 h-7" />
+                </div>
+                <span className="relative flex-1 text-2xl font-bold tracking-tight">{label}</span>
+                <ChevronRight className="relative w-6 h-6 opacity-70 group-hover:translate-x-1 transition-transform" />
+              </button>
+            ))}
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
+
 export default function App() {
   // Navigation State
   const [activeMainFolder, setActiveMainFolder] = useState(null);
@@ -559,11 +645,18 @@ export default function App() {
   // Data State
   const [allProjects, setAllProjects] = useState([]); 
   const [localUpdates, setLocalUpdates] = useState([]); 
-  const [allUpdates, setAllUpdates] = useState([]);
   const [customMainFolders, setCustomMainFolders] = useState([]);
   const [customCategories, setCustomCategories] = useState([]);
   const [staffUsers, setStaffUsers] = useState([]);
   const [loggedInUser, setLoggedInUser] = useState(null);
+
+  // Old / New section
+  const [section, setSection] = useState(null); // null = choose screen, 'old' or 'new'
+  const [sectionReady, setSectionReady] = useState(false);
+  const [sectionError, setSectionError] = useState(null);
+  const [sectionRetry, setSectionRetry] = useState(0);
+  const [oldUpdates, setOldUpdates] = useState([]);
+  const [newUpdates, setNewUpdates] = useState([]);
 
   // Modals & Dialogs
   const [isAddingMainFolderModalOpen, setIsAddingMainFolderModalOpen] = useState(false);
@@ -590,7 +683,7 @@ export default function App() {
     try {
       let updates = [];
       if (user && !authError) {
-        const updatesSnap = await getDocs(collection(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'project_updates'));
+        const updatesSnap = await getDocs(collection(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'project_updates')));
         updatesSnap.forEach(document => updates.push({ id: document.id, ...document.data() }));
       } else {
         updates = localUpdates;
@@ -606,7 +699,7 @@ export default function App() {
       const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(exportData, null, 2));
       const downloadAnchorNode = document.createElement('a');
       downloadAnchorNode.setAttribute("href", dataStr);
-      downloadAnchorNode.setAttribute("download", "tanur_tracker_backup.json");
+      downloadAnchorNode.setAttribute("download", `tanur_tracker_backup_${section}.json`);
       document.body.appendChild(downloadAnchorNode);
       downloadAnchorNode.click();
       downloadAnchorNode.remove();
@@ -627,22 +720,22 @@ export default function App() {
         if (user && !authError) {
           if (importedData.main_folders) {
             for (const mf of importedData.main_folders) {
-              await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'main_folders', mf.id), mf);
+              await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'main_folders'), mf.id), mf);
             }
           }
           if (importedData.categories) {
             for (const cat of importedData.categories) {
-              await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'categories', cat.id), cat);
+              await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'categories'), cat.id), cat);
             }
           }
           if (importedData.projects) {
             for (const proj of importedData.projects) {
-              await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'projects', proj.id), proj);
+              await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'projects'), proj.id), proj);
             }
           }
           if (importedData.project_updates) {
             for (const upd of importedData.project_updates) {
-              await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'project_updates', upd.id), upd);
+              await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'project_updates'), upd.id), upd);
             }
           }
           alert("Import successful!");
@@ -684,29 +777,9 @@ export default function App() {
     return () => unsubscribeAuth();
   }, []);
 
+  // Shared data: staff logins, and updates of both sections (for notification badges)
   useEffect(() => {
     if (!user || authError) return;
-
-    const mainFoldersRef = collection(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'main_folders');
-    const unsubMain = onSnapshot(mainFoldersRef, (snap) => {
-      const data = []; snap.forEach(doc => data.push({ id: doc.id, ...doc.data() }));
-      data.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
-      setCustomMainFolders(data);
-    });
-
-    const categoriesRef = collection(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'categories');
-    const unsubCat = onSnapshot(categoriesRef, (snap) => {
-      const data = []; snap.forEach(doc => data.push({ id: doc.id, ...doc.data() }));
-      data.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
-      setCustomCategories(data);
-    });
-
-    const projectsRef = collection(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'projects');
-    const unsubProj = onSnapshot(projectsRef, (snap) => {
-      const data = []; snap.forEach(doc => data.push({ id: doc.id, ...doc.data() }));
-      data.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
-      setAllProjects(data);
-    });
 
     const staffRef = collection(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'staff_users');
     const unsubStaff = onSnapshot(staffRef, (snap) => {
@@ -714,14 +787,106 @@ export default function App() {
       setStaffUsers(data);
     });
 
-    const updatesRef = collection(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'project_updates');
-    const unsubUpdates = onSnapshot(updatesRef, (snap) => {
+    const unsubOldUpdates = onSnapshot(collection(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl('old', 'project_updates')), (snap) => {
       const data = []; snap.forEach(doc => data.push({ id: doc.id, ...doc.data() }));
-      setAllUpdates(data);
+      setOldUpdates(data);
     });
 
-    return () => { unsubMain(); unsubCat(); unsubProj(); unsubStaff(); unsubUpdates(); };
+    const unsubNewUpdates = onSnapshot(collection(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl('new', 'project_updates')), (snap) => {
+      const data = []; snap.forEach(doc => data.push({ id: doc.id, ...doc.data() }));
+      setNewUpdates(data);
+    }, (err) => console.warn('New updates listener', err));
+
+    return () => { unsubStaff(); unsubOldUpdates(); unsubNewUpdates(); };
   }, [user, authError]);
+
+  // Section data: folders and projects of the open section only
+  useEffect(() => {
+    setCustomMainFolders([]); setCustomCategories([]); setAllProjects([]); setLocalUpdates([]);
+    setSectionReady(false); setSectionError(null);
+    if (!section || !user || authError) return;
+
+    let cancelled = false;
+    let unsubs = [];
+
+    const listen = () => {
+      const mainFoldersRef = collection(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'main_folders'));
+      unsubs.push(onSnapshot(mainFoldersRef, (snap) => {
+        const data = []; snap.forEach(doc => data.push({ id: doc.id, ...doc.data() }));
+        data.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+        setCustomMainFolders(data);
+      }));
+
+      const categoriesRef = collection(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'categories'));
+      unsubs.push(onSnapshot(categoriesRef, (snap) => {
+        const data = []; snap.forEach(doc => data.push({ id: doc.id, ...doc.data() }));
+        data.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+        setCustomCategories(data);
+      }));
+
+      const projectsRef = collection(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'projects'));
+      unsubs.push(onSnapshot(projectsRef, (snap) => {
+        const data = []; snap.forEach(doc => data.push({ id: doc.id, ...doc.data() }));
+        data.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+        setAllProjects(data);
+      }));
+      setSectionReady(true);
+    };
+
+    if (section === 'new') {
+      ensureNewSectionFolders(db)
+        .then(() => { if (!cancelled) listen(); })
+        .catch((err) => { console.error('New section setup failed', err); if (!cancelled) setSectionError(err.code || err.message || 'error'); });
+    } else {
+      listen();
+    }
+
+    return () => { cancelled = true; unsubs.forEach(u => u()); };
+  }, [section, user, authError, sectionRetry]);
+
+  const allUpdates = section === 'new' ? newUpdates : oldUpdates;
+
+  // Android / browser back: go up one level inside the app instead of leaving it
+  const navStateRef = useRef({});
+  navStateRef.current = { section, activeMainFolder, activeSubFolder };
+  const navDepth = loggedInUser ? (section ? 1 : 0) + (activeMainFolder ? 1 : 0) + (activeSubFolder ? 1 : 0) : 0;
+  const pushedDepthRef = useRef(0);
+  useEffect(() => {
+    while (pushedDepthRef.current < navDepth) {
+      window.history.pushState({ trackerDepth: pushedDepthRef.current + 1 }, '');
+      pushedDepthRef.current += 1;
+    }
+    if (pushedDepthRef.current > navDepth) pushedDepthRef.current = navDepth;
+  }, [navDepth]);
+  useEffect(() => {
+    const onPop = () => {
+      const { section: sec, activeMainFolder: mf, activeSubFolder: sf } = navStateRef.current;
+      pushedDepthRef.current = Math.max(0, pushedDepthRef.current - 1);
+      if (sf) setActiveSubFolder(null);
+      else if (mf) setActiveMainFolder(null);
+      else if (sec) setSection(null);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  // In-app back buttons use the same history step, so both ways stay in sync
+  const goBack = () => {
+    if (pushedDepthRef.current > 0) window.history.back();
+    else if (activeSubFolder) setActiveSubFolder(null);
+    else if (activeMainFolder) setActiveMainFolder(null);
+    else if (section) setSection(null);
+  };
+
+  const openSection = (sec) => {
+    setActiveMainFolder(null); setActiveSubFolder(null); setExpandedProjectId(null);
+    setSection(sec);
+  };
+
+  const logOut = () => {
+    setActiveMainFolder(null); setActiveSubFolder(null); setExpandedProjectId(null);
+    setSection(null); setLoggedInUser(null);
+  };
 
   // Merge Default & Custom Data
   const displayMainFoldersMap = new Map();
@@ -763,7 +928,30 @@ export default function App() {
   });
 
   if (!loggedInUser) {
-    return <LoginScreen onLogin={setLoggedInUser} staffUsers={staffUsers} authError={authError} allUpdates={allUpdates} />;
+    return <LoginScreen onLogin={setLoggedInUser} staffUsers={staffUsers} authError={authError} allUpdates={[...oldUpdates, ...newUpdates]} />;
+  }
+
+  if (!section) {
+    return <SectionChooser onChoose={openSection} onLogOut={logOut} userName={loggedInUser.username} />;
+  }
+
+  if (!sectionReady) {
+    return (
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-6 font-sans">
+        {sectionError ? (
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-sm p-8 text-center">
+            <AlertTriangle className="w-8 h-8 text-rose-500 mx-auto mb-4" />
+            <p className="font-semibold text-slate-800 mb-6">Couldn't open New. Please try again.</p>
+            <div className="flex gap-3">
+              <button onClick={() => setSection(null)} className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl transition-colors">Back</button>
+              <button onClick={() => setSectionRetry(r => r + 1)} className="flex-1 py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl transition-colors">Try again</button>
+            </div>
+          </div>
+        ) : (
+          <Loader2 className="w-8 h-8 text-indigo-600 animate-spin" />
+        )}
+      </div>
+    );
   }
 
   // Filter SubFolders based on active Main Folder
@@ -788,7 +976,7 @@ export default function App() {
     setCustomMainFolders(prev => [...prev, newMF]);
     setIsAddingMainFolderModalOpen(false); setNewNameInput('');
     if (user && !authError) {
-      try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'main_folders', newMF.id), newMF); } catch(err) { console.warn(err); }
+      try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'main_folders'), newMF.id), newMF); } catch(err) { console.warn(err); }
     }
   };
 
@@ -804,7 +992,7 @@ export default function App() {
     setCustomCategories(prev => [...prev, newSub]);
     setIsAddingCategoryModalOpen(false); setNewNameInput('');
     if (user && !authError) {
-      try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'categories', newSub.id), newSub); } catch(err) { console.warn(err); }
+      try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'categories'), newSub.id), newSub); } catch(err) { console.warn(err); }
     }
   };
 
@@ -813,13 +1001,13 @@ export default function App() {
     const projectData = { id: projectId, localBodyIds: Array.isArray(bodyIds) ? bodyIds : [bodyIds], name: projectName, createdAt: new Date().toISOString(), updateCount: 0 };
     setAllProjects(prev => [...prev, projectData]);
     if (user && !authError) {
-      try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'projects', projectId), projectData); } catch (err) { console.warn(err); }
+      try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'projects'), projectId), projectData); } catch (err) { console.warn(err); }
     }
   };
 
   const executeMoveSubFolder = async (subFolderId, newMainFolderId) => {
     if (user && !authError) {
-      try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'categories', subFolderId), { mainFolderId: newMainFolderId }, { merge: true }); }
+      try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'categories'), subFolderId), { mainFolderId: newMainFolderId }, { merge: true }); }
       catch (err) { console.error("Move failed", err); }
     } else {
       setCustomCategories(prev => {
@@ -844,7 +1032,7 @@ export default function App() {
        defaultValue: item.name,
        onConfirm: async (newName) => {
           if (user && !authError) {
-             try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', collectionName, item.id), { name: newName }, { merge: true }); } catch (err) { console.error(err); }
+             try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, collectionName), item.id), { name: newName }, { merge: true }); } catch (err) { console.error(err); }
           } else {
              localSetter(prev => {
                 const idx = prev.findIndex(c => c.id === item.id);
@@ -865,9 +1053,9 @@ export default function App() {
           if (dayValues === undefined) {
              // To remove the field, we can use deleteField() from firestore if imported, but it's simpler to set it to null and let the frontend treat null/undefined the same, or just save null.
              // Actually, saving null or undefined might not clear it perfectly without deleteField, but let's save null to indicate "inherit".
-             await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'projects', item.id), { wuDay: null }, { merge: true });
+             await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'projects'), item.id), { wuDay: null }, { merge: true });
           } else {
-             await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'projects', item.id), { wuDay: dayValues }, { merge: true });
+             await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'projects'), item.id), { wuDay: dayValues }, { merge: true });
           }
         } catch (err) { console.error(err); }
       }
@@ -886,7 +1074,7 @@ export default function App() {
     });
 
     if (user && !authError) {
-      try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', collectionName, item.id), { wuDay: dayValues }, { merge: true }); } catch (err) { console.error(err); }
+      try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, collectionName), item.id), { wuDay: dayValues }, { merge: true }); } catch (err) { console.error(err); }
     }
   };
 
@@ -905,7 +1093,7 @@ export default function App() {
     setActiveMainFolder(prev => prev && prev.id === folder.id ? { ...prev, contacts: updatedContacts } : prev);
 
     if (user && !authError) {
-      try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', collectionName, folder.id), { contacts: updatedContacts }, { merge: true }); } catch (err) { console.error(err); }
+      try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, collectionName), folder.id), { contacts: updatedContacts }, { merge: true }); } catch (err) { console.error(err); }
     }
   };
 
@@ -915,7 +1103,7 @@ export default function App() {
        message: `Type "delete" below to confirm deletion of "${item.name}".`,
        onConfirm: async () => {
           if (user && !authError) {
-             try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', collectionName, item.id), { deleted: true }, { merge: true }); } catch (err) { console.error(err); }
+             try { await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, collectionName), item.id), { deleted: true }, { merge: true }); } catch (err) { console.error(err); }
           } else {
              localSetter(prev => {
                 const idx = prev.findIndex(c => c.id === item.id);
@@ -976,14 +1164,15 @@ export default function App() {
       <header className="bg-white shadow-sm shrink-0 z-10">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex justify-between items-center">
           <div className="flex items-center gap-3">
-            {activeMainFolder && (
-              <button onClick={() => setActiveMainFolder(null)} className="p-1.5 -ml-2 rounded-full hover:bg-slate-100 text-slate-600 transition-colors">
-                <ArrowLeft className="w-5 h-5 sm:w-6 sm:h-6" />
-              </button>
-            )}
+            <button onClick={goBack} className="p-1.5 -ml-2 rounded-full hover:bg-slate-100 text-slate-600 transition-colors" title="Back">
+              <ArrowLeft className="w-5 h-5 sm:w-6 sm:h-6" />
+            </button>
             <h1 className="text-lg sm:text-2xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
               <MapIcon className="w-5 h-5 sm:w-7 sm:h-7 text-indigo-600" />
               {activeMainFolder ? activeMainFolder.name : "Tanur Projects Tracker"}
+              <span className={`ml-1 text-[10px] sm:text-xs font-bold px-2.5 py-1 rounded-full ${section === 'new' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-700'}`}>
+                {section === 'new' ? 'New' : 'Old'}
+              </span>
               {!activeMainFolder && (
                 <>
                   <span className="ml-1 sm:ml-2 text-[10px] sm:text-xs font-bold bg-indigo-100 text-indigo-800 px-2 sm:px-3 py-1 rounded-full flex items-center gap-1">
@@ -1035,7 +1224,7 @@ export default function App() {
                 <Settings className="w-5 h-5 sm:w-6 sm:h-6" />
               </button>
             )}
-            <button onClick={() => setLoggedInUser(null)} className="p-2 bg-slate-100 hover:bg-red-100 text-slate-700 hover:text-red-600 rounded-full transition-colors relative" title="Log Out">
+            <button onClick={logOut} className="p-2 bg-slate-100 hover:bg-red-100 text-slate-700 hover:text-red-600 rounded-full transition-colors relative" title="Log Out">
               <LogOut className="w-5 h-5 sm:w-6 sm:h-6" />
             </button>
             {isSettingsOpen && (
@@ -1111,7 +1300,7 @@ export default function App() {
           onSave={async (projectId, newBodyIds) => {
             setAllProjects(prev => prev.map(p => p.id === projectId ? { ...p, localBodyIds: newBodyIds } : p));
             if (user && !authError) {
-              try { await updateDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'projects', projectId), { localBodyIds: newBodyIds }); } catch (e) {}
+              try { await updateDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'projects'), projectId), { localBodyIds: newBodyIds }); } catch (e) {}
             }
             setLinkProjectData(null);
           }}
@@ -1258,10 +1447,11 @@ export default function App() {
       {/* Project Modal (When Sub-folder is opened) */}
       {activeSubFolder && (
         <ProjectModal 
+          section={section}
           loggedInUser={loggedInUser}
           body={activeSubFolder}  
           allSubFolders={allSubFolders}
-          onClose={() => setActiveSubFolder(null)}
+          onClose={goBack}
           projects={allProjects.filter(p => p.localBodyIds && p.localBodyIds.includes(activeSubFolder.id))}
           allUpdates={allUpdates}
           localUpdates={localUpdates}
@@ -1273,7 +1463,7 @@ export default function App() {
               localBodyIds: [activeSubFolder.id], isFinished: false, createdAt: new Date().toISOString() 
             };
             setAllProjects(prev => [...prev, newProject]);
-            if (user && !authError) { try { setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'projects', newProject.id), newProject); } catch (e){} }
+            if (user && !authError) { try { setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'projects'), newProject.id), newProject); } catch (e){} }
           }}
           user={user} authError={authError} db={db}
           setActionMenu={setActionMenu} setConfirmDialog={setTypeToDeleteDialog} setPromptDialog={setPromptDialog} setLinkProjectData={setLinkProjectData} onUpdateFolderContacts={handleUpdateFolderContacts}
@@ -1443,7 +1633,7 @@ function ContactListModal({ folder, onClose, onSaveContact, setActionMenu }) {
 }
 
 // --- PROJECT MODAL & ACCORDION (Preserved full logic) ---
-function ProjectModal({ body, allSubFolders, onClose, projects, onAddProject, user, authError, db, allUpdates, localUpdates, setLocalUpdates, setAllProjects, setActionMenu, setConfirmDialog, setPromptDialog, setLinkProjectData, onUpdateFolderContacts, loggedInUser, expandedProjectId, setExpandedProjectId, setWuDayItem }) {
+function ProjectModal({ section, body, allSubFolders, onClose, projects, onAddProject, user, authError, db, allUpdates, localUpdates, setLocalUpdates, setAllProjects, setActionMenu, setConfirmDialog, setPromptDialog, setLinkProjectData, onUpdateFolderContacts, loggedInUser, expandedProjectId, setExpandedProjectId, setWuDayItem }) {
   const [isAddingProject, setIsAddingProject] = useState(false);
   const [showContactsModal, setShowContactsModal] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
@@ -1619,6 +1809,7 @@ function ProjectModal({ body, allSubFolders, onClose, projects, onAddProject, us
               <>
                 {filteredActiveProjects.map((project) => (
                   <ProjectAccordion 
+                    section={section}
                     loggedInUser={loggedInUser}
                     key={project.id} project={project} theme={body.theme} index={activeProjects.findIndex(p => p.id === project.id)} user={user} authError={authError} db={db}
                     allSubFolders={allSubFolders}
@@ -1642,6 +1833,7 @@ function ProjectModal({ body, allSubFolders, onClose, projects, onAddProject, us
                 
                 {filteredFinishedProjects.map((project) => (
                   <ProjectAccordion 
+                    section={section}
                     loggedInUser={loggedInUser}
                     key={project.id} project={project} theme={body.theme} index={finishedProjects.findIndex(p => p.id === project.id)} user={user} authError={authError} db={db}
                     allSubFolders={allSubFolders}
@@ -1702,7 +1894,7 @@ function ProjectModal({ body, allSubFolders, onClose, projects, onAddProject, us
   );
 }
 
-function ProjectAccordion({ project, theme, index, user, authError, db, allSubFolders, allUpdates, localUpdates, isLoadingUpdates, setLocalUpdates, setAllProjects, setActionMenu, setConfirmDialog, setPromptDialog, setLinkProjectData, loggedInUser, expandedProjectId, setExpandedProjectId, setWuDayItem }) {
+function ProjectAccordion({ section, project, theme, index, user, authError, db, allSubFolders, allUpdates, localUpdates, isLoadingUpdates, setLocalUpdates, setAllProjects, setActionMenu, setConfirmDialog, setPromptDialog, setLinkProjectData, loggedInUser, expandedProjectId, setExpandedProjectId, setWuDayItem }) {
   const [isOpen, setIsOpen] = useState(false);
   const [updateText, setUpdateText] = useState('');
   const [attachments, setAttachments] = useState([]);
@@ -1864,8 +2056,8 @@ function ProjectAccordion({ project, theme, index, user, authError, db, allSubFo
         const projectUpdate = { updateCount: (project.updateCount || 0) + 1 };
         if (needsWeeklyUpdate) projectUpdate.lastWeeklyUpdate = new Date().toISOString();
         await Promise.all([
-          setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'project_updates', updateId), newUpdate),
-          updateDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'projects', project.id), projectUpdate)
+          setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'project_updates'), updateId), newUpdate),
+          updateDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'projects'), project.id), projectUpdate)
         ]);
       } else throw new Error("Fallback local");
     } catch (err) {
@@ -1920,7 +2112,7 @@ function ProjectAccordion({ project, theme, index, user, authError, db, allSubFo
             }));
           }
           const newUpdate = { id: updateId, projectId: project.id, text: editUpdateText, attachments: finalAttachments, timestamp: missedEntry ? missedEntry.timestamp : new Date().toISOString(), isWeeklyUpdate: true, createdAt: new Date().toISOString() };
-          await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'project_updates', updateId), newUpdate);
+          await setDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'project_updates'), updateId), newUpdate);
         } else {
           finalAttachments = editAttachments.map(att => att.isExisting ? att : { type: att.type, url: att.data, name: att.name });
           const newUpdate = { id: updateId, projectId: project.id, text: editUpdateText, attachments: finalAttachments, timestamp: missedEntry ? missedEntry.timestamp : new Date().toISOString(), isWeeklyUpdate: true };
@@ -1937,7 +2129,7 @@ function ProjectAccordion({ project, theme, index, user, authError, db, allSubFo
           if (att.isExisting) return Promise.resolve({ type: att.type, url: att.url, name: att.name });
           return uploadToCloudinary(att.data, att.type === 'pdf' ? 'raw' : 'image').then(url => ({ type: att.type, url, name: att.name })).catch(() => ({ type: att.type, url: att.data, name: att.name }));
         }));
-        await updateDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'project_updates', editingUpdateId), { text: editUpdateText, attachments: finalAttachments, images: [] });
+        await updateDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'project_updates'), editingUpdateId), { text: editUpdateText, attachments: finalAttachments, images: [] });
       } else {
         finalAttachments = editAttachments.map(att => att.isExisting ? att : { type: att.type, url: att.data, name: att.name });
         setLocalUpdates(prev => prev.map(u => u.id === editingUpdateId ? { ...u, text: editUpdateText, attachments: finalAttachments, images: [] } : u));
@@ -1951,17 +2143,17 @@ function ProjectAccordion({ project, theme, index, user, authError, db, allSubFo
       { label: project.isFinished ? "Mark as Active" : "Mark as Finished", icon: <CheckCircle2 className="w-4 h-4"/>, onClick: async () => {
         const newStatus = !project.isFinished;
         setAllProjects(prev => prev.map(p => p.id === project.id ? { ...p, isFinished: newStatus } : p));
-        if (user && !authError) { try { await updateDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'projects', project.id), { isFinished: newStatus }); } catch (e){} }
+        if (user && !authError) { try { await updateDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'projects'), project.id), { isFinished: newStatus }); } catch (e){} }
       }},
       { label: "Make a Copy (Link)", icon: <Copy className="w-4 h-4"/>, onClick: () => setLinkProjectData(project) },
       { label: "Weekly Update Days", icon: <Calendar className="w-4 h-4"/>, onClick: () => setWuDayItem(project) },
       { label: "Edit Name", icon: <Edit3 className="w-4 h-4"/>, onClick: () => setPromptDialog({ title: "Edit Project Name", defaultValue: project.name, onConfirm: async (n) => {
         setAllProjects(prev => prev.map(p => p.id === project.id ? { ...p, name: n } : p));
-        if (user && !authError) { try { await updateDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'projects', project.id), { name: n }); } catch (e){} }
+        if (user && !authError) { try { await updateDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'projects'), project.id), { name: n }); } catch (e){} }
       }})},
       { label: "Delete Project", icon: <Trash2 className="w-4 h-4"/>, danger: true, onClick: () => setConfirmDialog({ title: "Delete Project", message: "Type 'delete' below to confirm project deletion.", onConfirm: async () => {
         setAllProjects(prev => prev.filter(p => p.id !== project.id));
-        if (user && !authError) { try { await deleteDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'projects', project.id)); } catch (e){} }
+        if (user && !authError) { try { await deleteDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'projects'), project.id)); } catch (e){} }
       }})}
     ]});
   };
@@ -1972,8 +2164,8 @@ function ProjectAccordion({ project, theme, index, user, authError, db, allSubFo
       setAllProjects(prev => prev.map(p => p.id === project.id ? { ...p, updateCount: Math.max(0, (p.updateCount || 0) - 1) } : p));
       if (user && !authError) {
         try {
-          await deleteDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'project_updates', update.id));
-          await updateDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', 'projects', project.id), { updateCount: Math.max(0, (project.updateCount || 0) - 1) });
+          await deleteDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'project_updates'), update.id));
+          await updateDoc(doc(db, 'artifacts', CANVAS_APP_ID, 'public', 'data', sectionColl(section, 'projects'), project.id), { updateCount: Math.max(0, (project.updateCount || 0) - 1) });
         } catch (e) {}
       }
     }});
